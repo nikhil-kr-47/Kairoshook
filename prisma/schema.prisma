@@ -38,6 +38,8 @@ model WebhookEvent {
   receivedAt      DateTime    @default(now())
   processedAt     DateTime?
   updatedAt       DateTime    @updatedAt
+    clientId        String?
+  client          Client?     @relation(fields: [clientId], references: [id], onDelete: SetNull)
 
   @@index([eventId])
   @@index([entityId])
@@ -57,4 +59,52 @@ model IdempotencyRecord {
 
   @@index([key])
   @@index([expiresAt])
+}
+
+// ==========================================
+// 4. Multi-Tenant Client (e.g. Nike, Zomato)
+// ==========================================
+model Client{
+  id String @id @default(uuid())
+  name String
+  slug String @unique // Used in Ingestion URL: /webhooks/:clientSlug/:provider
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  endpoints WebhookEndpoint[]
+  dependencyRules DependencyRule[]
+  webhookEvents WebhookEvent[]
+}
+
+// ==========================================
+// 5. Client Provider Config (Secret + Target URL)
+// ==========================================
+model WebhookEndpoint{
+  id String @id @default(uuid())
+  client Client @relation(fields:[clientId],references:[id],onDelete:Cascade)
+  clientId String
+  provider String
+  signingSecret String @unique
+  targetUrl     String   // Client's backend URL for Phase 4 delivery
+  ingestionUrl String @unique // e.g. "/api/v1/webhooks/cli_nike_99/stripe"
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([clientId, provider])
+}
+
+// ==========================================
+// 6. Client Dependency Rules (Phase 3 Reconciler)
+// ==========================================
+model DependencyRule {
+  id String @id @default(uuid())
+  clientId String
+  client Client @relation(fields:[clientId],references:[id],onDelete:Cascade)
+  provider String
+  topic String
+  prerequisiteTopic String   // Must complete first, e.g. "order.paid"
+  createdAt DateTime @default(now())
+  @@unique([clientId, provider, topic, prerequisiteTopic])
+  @@index([clientId, provider, topic])
 }
