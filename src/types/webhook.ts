@@ -16,6 +16,7 @@ export interface VerificationResult{
 
 //For our redis queue
 export interface QueuedEventData {
+  clientId?: string;
   eventId: string;
   provider: SupportedProvider;
   topic: string;

@@ -9,6 +9,7 @@ import {prisma} from '../services/db.js';
 import 'dotenv/config';
 import {WEBHOOK_STREAM_KEY} from '../services/queue.js';
 import {markEventCompleted} from '../services/idempotency.js';
+import {checkDependency,reconcileWaitingChildren} from '../services/reconciler.js';
 
 // Central consumer group for database persistence
 const CONSUMER_GROUP = 'group:webhooks:db_writers'; // Name of a dispatcher group
@@ -44,46 +45,75 @@ async function initConsumerGroup() : Promise<void> {
  * 2. Process a Single Webhook Event
  */
 
-async function processEvent(streamId : string,fields:Record<string,string>) : Promise<void> {
-    const { eventId, provider, topic, entityId, payload } = fields;
-    if (!eventId) {
-    console.warn(`⚠️ [WORKER] Dropping malformed event without eventId (Stream ID: ${streamId})`);
+async function processEvent(streamId: string, fields: Record<string, string>): Promise<void> {
+  const { clientId, eventId, provider, topic, entityId, payload } = fields;
+  if (!eventId) {
+    console.warn(`[WORKER] Dropping malformed event without eventId (Stream ID: ${streamId})`);
     await redis.xack(WEBHOOK_STREAM_KEY, CONSUMER_GROUP, streamId);
     return;
   }
 
-  try{
-     // Parse the payload into a JSON object for Postgres Json column
+  const resolvedClientId = clientId || null;
+  const resolvedEntityId = entityId || null;
+  const resolvedTopic = topic || 'generic.event';
+
+  try {
+    // Parse the payload into a JSON object for Postgres Json column
     let parsedPayload: any;
-    try{
-        parsedPayload=JSON.parse(payload);
-    }catch{
-        parsedPayload={raw:payload};
+    try {
+      parsedPayload = JSON.parse(payload);
+    } catch {
+      parsedPayload = { raw: payload };
     }
 
-    await prisma.webhookEvent.create({
-        data:{
-            eventId,
-            provider,
-            topic: topic || 'generic.event',
-            entityId: entityId || null,
-            payload: parsedPayload,
-            status: 'COMPLETED',
-            processedAt: new Date()
-        }
-    });
-    console.log(`[POSTGRES COMMITTED] Saved "${eventId}" (${provider}:${topic}) into database!`);
+    // Step A: Phase 3 Gate — check if prerequisites have COMPLETED
+    const dep = await checkDependency(
+      resolvedClientId,
+      provider,
+      resolvedEntityId,
+      resolvedTopic
+    );
 
-    // Step B: Update Redis Idempotency Record to 'COMPLETED' (7-day replay cache)
+    // Step B: Save to PostgreSQL as COMPLETED or WAITING_DEPENDENCY
+    await prisma.webhookEvent.create({
+      data: {
+        clientId: resolvedClientId,
+        eventId,
+        provider,
+        topic: resolvedTopic,
+        entityId: resolvedEntityId,
+        payload: parsedPayload,
+        status: dep.ready ? 'COMPLETED' : 'WAITING_DEPENDENCY',
+        processedAt: dep.ready ? new Date() : null
+      }
+    });
+
+    if (dep.ready) {
+      console.log(`💾 [POSTGRES COMMITTED] Saved "${eventId}" (${provider}:${resolvedTopic}) as COMPLETED!`);
+    } else {
+      console.log(
+        `⏳ [WAITING ROOM] Held "${eventId}" (${resolvedTopic}) — waiting on: ${dep.missingTopics?.join(', ')}`
+      );
+    }
+
+    // Step C: Update Redis Idempotency Record & acknowledge stream
     await markEventCompleted(provider, eventId, {
       received: true,
       eventId,
-      status: 'PROCESSED_AND_STORED'
+      status: dep.ready ? 'PROCESSED_AND_STORED' : 'WAITING_DEPENDENCY'
     });
+    await redis.xack(WEBHOOK_STREAM_KEY, CONSUMER_GROUP, streamId);
 
-    // Step C: Acknowledge the Stream (XACK)
-    await redis.xack(WEBHOOK_STREAM_KEY,CONSUMER_GROUP,streamId);
-  }catch (error: any) {
+    // Step D: Domino Wake-Up — unblock any waiting children if THIS event completed
+    if (dep.ready) {
+      await reconcileWaitingChildren(
+        resolvedClientId,
+        provider,
+        resolvedEntityId,
+        resolvedTopic
+      );
+    }
+  } catch (error: any) {
     // PostgreSQL P2002 = Unique Constraint Violation (duplicate event arrived after 7 days)
     if (error.code === 'P2002') {
       console.log(`[LONG-TERM DUPLICATE] "${eventId}" already exists in PostgreSQL! Safely discarding.`);

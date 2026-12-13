@@ -44,6 +44,7 @@ model WebhookEvent {
   @@index([eventId])
   @@index([entityId])
   @@index([status])
+  @@index([clientId, provider, entityId, topic, status])
 }
 
 // ==========================================
@@ -84,7 +85,7 @@ model WebhookEndpoint{
   client Client @relation(fields:[clientId],references:[id],onDelete:Cascade)
   clientId String
   provider String
-  signingSecret String @unique
+  signingSecret String
   targetUrl     String   // Client's backend URL for Phase 4 delivery
   ingestionUrl String @unique // e.g. "/api/v1/webhooks/cli_nike_99/stripe"
   isActive      Boolean  @default(true)
@@ -107,4 +108,5 @@ model DependencyRule {
   createdAt DateTime @default(now())
   @@unique([clientId, provider, topic, prerequisiteTopic])
   @@index([clientId, provider, topic])
+  @@index([clientId, provider, prerequisiteTopic])
 }

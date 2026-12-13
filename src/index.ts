@@ -35,13 +35,14 @@ app.get('/health', (_req: Request, res: Response) => {
 });
 
 // ==========================================
-// 3. The Webhook Ingestion Route (Guard 1 + Guard 2 + Redis Streams)
+// 3. The Webhook Ingestion Route (Multi-Tenant Guard 1 + Guard 2 + Redis Streams)
 // ==========================================
 app.post(
-  '/api/v1/webhooks/:provider',
-  enforceWebhookSignature, // <-- Guard 1 HMAC Signature Verification!
-  async(req: AuthenticatedWebhookRequest, res: Response) => {
-    const  provider  = req.params.provider as string || 'custom';
+  '/api/v1/webhooks/:clientSlug/:provider',
+  enforceWebhookSignature, // <-- Guard 1: Resolves client + verifies HMAC signature!
+  async (req: AuthenticatedWebhookRequest, res: Response) => {
+    const provider = (req.params.provider as string) || 'custom';
+    const clientSlug = req.clientSlug || (req.params.clientSlug as string);
     const payload = req.body || {};
 
     // Extract standardized metadata from the payload:
@@ -56,7 +57,7 @@ app.post(
       });
     }
 
-    try{
+    try {
       // -------------------------------------------------------------
       // Guard 2: Hot Idempotency Mutex Lock Check (Atomic SET NX)
       // -------------------------------------------------------------
@@ -84,6 +85,7 @@ app.post(
       // Scenario C: FIRST_SEEN -> Push into Redis Streams Queue (< 1ms)
       // -------------------------------------------------------------
       const streamId = await pushToEventQueue({
+        clientId: req.clientId,
         eventId: String(eventId),
         provider,
         topic,
@@ -91,18 +93,19 @@ app.post(
         payload: req.rawBody || ''
       });
 
-      console.log(`📥 [QUEUED] Event "${eventId}" (${provider}:${topic}) pushed to stream -> Stream ID: ${streamId}`);
+      console.log(`📥 [QUEUED] [${clientSlug}] Event "${eventId}" (${provider}:${topic}) -> Stream ID: ${streamId}`);
 
-       // Return fast acknowledgement to provider (< 10ms total latency)
+      // Return fast acknowledgement to provider (< 10ms total latency)
       return res.status(200).json({
         received: true,
+        clientSlug,
         provider,
         eventId,
         streamId,
         status: 'QUEUED',
         timestamp: new Date().toISOString()
       });
-    }catch(error:any){
+    } catch (error: any) {
       console.error(`❌ [INGESTION ERROR] Failed processing ${eventId}:`, error.message);
       // Emergency rollback: Release lock so future provider retries aren't locked out
       await releaseEventLock(provider, String(eventId));
@@ -118,6 +121,6 @@ app.post(
 // 4. Start the HTTP Gateway
 // ==========================================
 app.listen(PORT, () => {
-  console.log(`\n KairosHook Gateway running live on http://localhost:${PORT}`);
-  console.log(`Guard 1 Security active on: POST /api/v1/webhooks/:provider\n`);
+  console.log(`\n🚀 KairosHook Gateway running live on http://localhost:${PORT}`);
+  console.log(`🛡️  Multi-Tenant Guard 1 & Guard 2 active on: POST /api/v1/webhooks/:clientSlug/:provider\n`);
 });
