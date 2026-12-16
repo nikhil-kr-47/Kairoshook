@@ -10,6 +10,7 @@ import 'dotenv/config';
 import {WEBHOOK_STREAM_KEY} from '../services/queue.js';
 import {markEventCompleted} from '../services/idempotency.js';
 import {checkDependency,reconcileWaitingChildren} from '../services/reconciler.js';
+import { deliverToClient, RETRY_DELAY_ZSET_KEY } from '../services/delivery.js';
 
 // Central consumer group for database persistence
 const CONSUMER_GROUP = 'group:webhooks:db_writers'; // Name of a dispatcher group
@@ -74,8 +75,10 @@ async function processEvent(streamId: string, fields: Record<string, string>): P
       resolvedTopic
     );
 
+    
+
     // Step B: Save to PostgreSQL as COMPLETED or WAITING_DEPENDENCY
-    await prisma.webhookEvent.create({
+    const event=await prisma.webhookEvent.create({
       data: {
         clientId: resolvedClientId,
         eventId,
@@ -83,13 +86,15 @@ async function processEvent(streamId: string, fields: Record<string, string>): P
         topic: resolvedTopic,
         entityId: resolvedEntityId,
         payload: parsedPayload,
-        status: dep.ready ? 'COMPLETED' : 'WAITING_DEPENDENCY',
-        processedAt: dep.ready ? new Date() : null
+        status: dep.ready ? 'PROCESSING' : 'WAITING_DEPENDENCY',
+        processedAt: null
       }
     });
 
+    let deliveryStatus: 'DELIVERED' | 'RETRY_SCHEDULED' | 'DEAD_LETTERED' | null = null;
+
     if (dep.ready) {
-      console.log(`💾 [POSTGRES COMMITTED] Saved "${eventId}" (${provider}:${resolvedTopic}) as COMPLETED!`);
+      deliveryStatus = await deliverToClient(resolvedClientId, provider, eventId, resolvedTopic);
     } else {
       console.log(
         `⏳ [WAITING ROOM] Held "${eventId}" (${resolvedTopic}) — waiting on: ${dep.missingTopics?.join(', ')}`
@@ -104,8 +109,8 @@ async function processEvent(streamId: string, fields: Record<string, string>): P
     });
     await redis.xack(WEBHOOK_STREAM_KEY, CONSUMER_GROUP, streamId);
 
-    // Step D: Domino Wake-Up — unblock any waiting children if THIS event completed
-    if (dep.ready) {
+    // Step D: Domino Wake-Up — unblock any waiting children only if THIS event delivered!
+    if (dep.ready && deliveryStatus === 'DELIVERED') {
       await reconcileWaitingChildren(
         resolvedClientId,
         provider,
@@ -129,9 +134,49 @@ async function processEvent(streamId: string, fields: Record<string, string>): P
  * 3. The Main Worker Loop
  */
 
+async function processDueRetries(): Promise<void> {
+  try {
+    const dueIds = await redis.zrangebyscore(RETRY_DELAY_ZSET_KEY, 0, Date.now());
+    if (dueIds.length === 0) return;
+
+    for (const webhookEventId of dueIds) {
+      const claimed = await redis.zrem(RETRY_DELAY_ZSET_KEY, webhookEventId);
+      if (claimed === 0) continue;
+
+      const event = await prisma.webhookEvent.findUnique({
+        where: { id: webhookEventId }
+      });
+      if (!event) continue;
+
+      const status = await deliverToClient(
+        event.clientId,
+        event.provider,
+        event.eventId,
+        event.topic
+      );
+
+      if (status === 'DELIVERED') {
+        await reconcileWaitingChildren(
+          event.clientId,
+          event.provider,
+          event.entityId,
+          event.topic
+        );
+      }
+    }
+  } catch (error: any) {
+    console.error('⚠️ [RETRY POLLER ERROR]:', error.message);
+  }
+}
+
 async function startWorker() : Promise<void> {
     console.log(`\n[WORKER STARTED] Consumer "${CONSUMER_NAME}" listening on ${WEBHOOK_STREAM_KEY}...\n`);
     await initConsumerGroup();
+
+    const retryTimer = setInterval(() => {
+      void processDueRetries();
+    }, 1000);
+
     while(isRunning){
         try{
             const response=await redis.xreadgroup(
@@ -169,6 +214,7 @@ async function startWorker() : Promise<void> {
              }
         }
     }
+    clearInterval(retryTimer);
     console.log('🛑 [WORKER SHUTDOWN] Worker closed cleanly.');
     await redis.quit();
     await prisma.$disconnect();

@@ -1,5 +1,5 @@
-import {prisma} from './db.js';
-import { markEventCompleted } from './idempotency.js';
+import { prisma } from './db.js';
+import { deliverToClient } from './delivery.js';
 
 export interface DependencyCheckResult{
     ready:boolean,
@@ -85,34 +85,20 @@ export async function reconcileWaitingChildren(clientId:string|null,provider:str
             orderBy:{receivedAt:'asc'}
         });
 
-        for(const event of waitingEvents){
+        for (const event of waitingEvents) {
             // Re-check ALL prerequisites (handles topics that wait on 2+ parents!)
             const check = await checkDependency(clientId, provider, entityId, event.topic);
             if (!check.ready) continue;
 
-            await prisma.webhookEvent.update({
-                where:{
-                    id:event.id
-                },
-                data:{
-                    status:'COMPLETED',
-                    processedAt:new Date()
-                }
-            });
+            const deliveryStatus = await deliverToClient(clientId, provider, event.eventId, event.topic);
 
-            await markEventCompleted(provider, event.eventId, {
-                received: true,
-                eventId: event.eventId,
-                status: 'RECONCILED_AND_STORED'
-            });
-
-            console.log(
-                `[RECONCILED] Unblocked "${event.eventId}" (${event.topic}) for entity "${entityId}"!`
-            );
-
-            wokenEventIds.push(event.eventId);
-            topicsToResolve.push(event.topic);
-            
+            if (deliveryStatus === 'DELIVERED') {
+                console.log(
+                    `🔄 [RECONCILED] Unblocked & delivered "${event.eventId}" (${event.topic}) for entity "${entityId}"!`
+                );
+                wokenEventIds.push(event.eventId);
+                topicsToResolve.push(event.topic);
+            }
         }
         
     }

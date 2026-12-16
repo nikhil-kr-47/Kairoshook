@@ -6,6 +6,9 @@ import {
 } from './middlewares/verifySignature.js';
 import {checkAndLockEvent,releaseEventLock} from './services/idempotency.js';
 import {pushToEventQueue} from './services/queue.js';
+import {prisma} from './services/db.js';
+import {redis} from './services/redis.js';
+import {RETRY_DELAY_ZSET_KEY} from './services/delivery.js';
 // import type {S} from './types/webhook.js';
 
 const app = express();
@@ -116,6 +119,51 @@ app.post(
     }
   }
 );
+
+// ==========================================
+// 3b. Dead-Letter Queue Replay Route (Phase 4)
+// ==========================================
+app.post('/api/v1/events/:eventId/replay', async (req: Request, res: Response) => {
+  const eventId = req.params.eventId as string;
+
+  try {
+    const event = await prisma.webhookEvent.findUnique({
+      where: { eventId }
+    });
+
+    if (!event) {
+      return res.status(404).json({ error: `WebhookEvent "${eventId}" not found.` });
+    }
+
+    if (event.status !== 'DEAD_LETTER') {
+      return res.status(400).json({
+        error: `Only DEAD_LETTER events can be replayed (current status: ${event.status}).`
+      });
+    }
+
+    await prisma.webhookEvent.update({
+      where: { id: event.id },
+      data: {
+        status: 'PROCESSING',
+        attempts: 0,
+        lastError: null
+      }
+    });
+
+    await redis.zadd(RETRY_DELAY_ZSET_KEY, Date.now(), event.id);
+
+    console.log(`🔁 [DLQ REPLAY] Re-queued "${eventId}" for immediate delivery`);
+
+    return res.status(200).json({
+      replayed: true,
+      eventId,
+      status: 'RETRY_QUEUED'
+    });
+  } catch (error: any) {
+    console.error(`❌ [DLQ REPLAY ERROR] Failed replaying ${eventId}:`, error.message);
+    return res.status(500).json({ error: 'Failed to replay event', message: error.message });
+  }
+});
 
 // ==========================================
 // 4. Start the HTTP Gateway
